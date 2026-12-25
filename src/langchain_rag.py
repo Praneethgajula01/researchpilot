@@ -1,41 +1,111 @@
 
 from pathlib import Path
 
+# PDF loading
 from langchain_community.document_loaders import PyPDFLoader
+
+# Chunking
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+# Embeddings
 from langchain_huggingface import HuggingFaceEmbeddings
+
+# Vector database
 from langchain_community.vectorstores import FAISS
 
+# Local LLM
 from langchain_openai import ChatOpenAI
-from langchain_core.documents import Document
+
+# Prompt and chain components
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 
-from langchain_classic.retrievers import ParentDocumentRetriever
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import FAISS
-from langchain.storage import InMemoryStore
 
-
-
-
-# ==========================================
-# CONFIGURATION
-# ==========================================
+# ----------------------------------
+# 1. CONFIGURATION
+# ----------------------------------
 
 PDF_FOLDER = Path("data/raw")
 
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 50
-TOP_K = 3
-
-USE_CONTEXTUAL_RETRIEVAL = False
+TOP_K = 4
 
 
-# ==========================================
-# STEP 1: CONNECT TO LOCAL LLM
-# ==========================================
+# ----------------------------------
+# 2. LOAD PDF DOCUMENTS
+# ----------------------------------
+
+print("Loading research papers...")
+
+pdf_files = list(PDF_FOLDER.glob("*.pdf"))
+
+if not pdf_files:
+    raise FileNotFoundError("No PDF files found in data/raw")
+
+documents = []
+
+for pdf_file in pdf_files:
+
+    loader = PyPDFLoader(str(pdf_file))
+
+    pages = loader.load()
+
+    for page in pages:
+        page.metadata["source"] = pdf_file.name
+
+    documents.extend(pages)
+
+print("Total pages loaded:", len(documents))
+
+
+# ----------------------------------
+# 3. SPLIT DOCUMENTS INTO CHUNKS
+# ----------------------------------
+
+print("Splitting documents...")
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=CHUNK_SIZE,
+    chunk_overlap=CHUNK_OVERLAP
+)
+
+chunks = splitter.split_documents(documents)
+
+print("Total chunks:", len(chunks))
+
+
+# ----------------------------------
+# 4. CREATE EMBEDDINGS
+# ----------------------------------
+
+print("Loading embedding model...")
+
+embeddings = HuggingFaceEmbeddings(
+    model_name="sentence-transformers/all-MiniLM-L6-v2"
+)
+
+
+# ----------------------------------
+# 5. CREATE FAISS VECTOR STORE
+# ----------------------------------
+
+print("Creating FAISS vector store...")
+
+vectorstore = FAISS.from_documents(
+    chunks,
+    embeddings
+)
+
+retriever = vectorstore.as_retriever(
+    search_kwargs={"k": TOP_K}
+)
+
+
+# ----------------------------------
+# 6. CONNECT LOCAL LLM
+# ----------------------------------
 
 llm = ChatOpenAI(
     base_url="http://127.0.0.1:1234/v1",
@@ -45,215 +115,34 @@ llm = ChatOpenAI(
 )
 
 
-# ==========================================
-# STEP 2: LOAD ALL PDF DOCUMENTS
-# ==========================================
-
-print("\nLoading research papers...")
-
-all_documents = []
-
-pdf_files = list(PDF_FOLDER.glob("*.pdf"))
-
-if not pdf_files:
-    raise FileNotFoundError(
-        f"No PDF files found in {PDF_FOLDER.resolve()}"
-    )
-
-for pdf_file in pdf_files:
-
-    print(f"Loading: {pdf_file.name}")
-
-    loader = PyPDFLoader(str(pdf_file))
-    documents = loader.load()
-
-    # Preserve the actual filename
-    for doc in documents:
-        doc.metadata["source"] = pdf_file.name
-
-    all_documents.extend(documents)
-
-print("Total pages loaded:", len(all_documents))
-
-
-# ==========================================
-# STEP 3: SPLIT DOCUMENTS INTO CHUNKS
-# ==========================================
-
-print("\nSplitting documents...")
-
-splitter = RecursiveCharacterTextSplitter(
-    chunk_size=CHUNK_SIZE,
-    chunk_overlap=CHUNK_OVERLAP
-)
-
-chunks = splitter.split_documents(all_documents)
-
-print("Total chunks created:", len(chunks))
-
-# Smaller chunks used for searching
-child_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=200,
-    chunk_overlap=30
-)
-
-# Larger parent sections
-parent_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=1000,
-    chunk_overlap=100
-)
-
-
-
-# ==========================================
-# STEP 4: CREATE EMBEDDING MODEL
-# ==========================================
-
-print("\nLoading embedding model...")
-
-embeddings = HuggingFaceEmbeddings(
-    model_name="sentence-transformers/all-MiniLM-L6-v2"
-)
-
-
-# ==========================================
-# STEP 5: CONTEXTUAL RETRIEVAL
-# ==========================================
-
-def contextualize_chunk(chunk, llm, page_text):
-
-    prompt = f"""
-You are preparing a research paper chunk for retrieval.
-
-Read the page and the selected chunk.
-
-Write a short description explaining the chunk's
-topic and relevant context from the page.
-
-Rules:
-- Use only information supported by the page.
-- Do not invent authors, results, datasets or methods.
-- Keep the original meaning unchanged.
-- Return only the contextual description.
-- If there is insufficient context, say so briefly.
-
-PAGE:
-{page_text[:4000]}
-
-SELECTED CHUNK:
-{chunk.page_content}
-"""
-
-    response = llm.invoke(prompt)
-
-    contextual_text = (
-        response.content.strip()
-        + "\n\n"
-        + chunk.page_content
-    )
-
-    return Document(
-        page_content=contextual_text,
-        metadata=chunk.metadata.copy()
-    )
-
-
-# Generate a lookup for each PDF page
-page_texts = {}
-
-for doc in all_documents:
-
-    key = (
-        doc.metadata["source"],
-        doc.metadata["page"]
-    )
-
-    page_texts[key] = doc.page_content
-
-
-contextual_chunks = []
-
-if USE_CONTEXTUAL_RETRIEVAL:
-
-    print("\nGenerating contextual descriptions...")
-
-    for i, chunk in enumerate(chunks):
-
-        key = (
-            chunk.metadata["source"],
-            chunk.metadata["page"]
-        )
-
-        page_text = page_texts[key]
-
-        contextual_chunk = contextualize_chunk(
-            chunk,
-            llm,
-            page_text
-        )
-
-        contextual_chunks.append(contextual_chunk)
-
-        print(
-            f"Contextualized chunk {i + 1}/{len(chunks)}"
-        )
-
-else:
-    contextual_chunks = chunks
-
-
-# ==========================================
-# STEP 6: STORE CHUNKS IN FAISS
-# ==========================================
-
-print("\nCreating FAISS vector store...")
-
-vectorstore = FAISS.from_documents(
-    contextual_chunks,
-    embeddings
-)
-
-print("Vector store created successfully!")
-
-
-# ==========================================
-# STEP 7: CREATE RETRIEVER
-# ==========================================
-
-retriever = vectorstore.as_retriever(
-    search_kwargs={"k": TOP_K}
-)
-
-
-# ==========================================
-# STEP 8: CREATE PROMPT TEMPLATE
-# ==========================================
+# ----------------------------------
+# 7. CREATE PROMPT
+# ----------------------------------
 
 prompt = ChatPromptTemplate.from_template("""
 You are ResearchPilot, a research paper assistant.
 
-Answer the question using only the provided context.
+Answer the user's question using ONLY the supplied context.
 
-Instructions:
-1. Give a clear and accurate answer.
-2. Do not invent information.
-3. If the answer is unavailable, say so.
-4. Mention the source filename and page number
-   when using information from a paper.
+Rules:
+- Do not invent information.
+- If the answer is unavailable, say so.
+- Use technical terminology correctly.
+- Mention the source paper and page when possible.
 
-CONTEXT:
+Context:
 {context}
 
-QUESTION:
+Question:
 {question}
 
-ANSWER:
+Answer:
 """)
 
 
-# ==========================================
-# STEP 9: FORMAT RETRIEVED DOCUMENTS
-# ==========================================
+# ----------------------------------
+# 8. FORMAT RETRIEVED DOCUMENTS
+# ----------------------------------
 
 def format_docs(docs):
 
@@ -262,74 +151,65 @@ def format_docs(docs):
     for doc in docs:
 
         source = doc.metadata.get("source", "Unknown")
-
-        # PyPDFLoader page numbers are zero-indexed
         page = doc.metadata.get("page", 0) + 1
 
-        formatted.append(
-            f"""
+        text = f"""
 Source: {source}
 Page: {page}
 
 Content:
 {doc.page_content}
 """
-        )
+
+        formatted.append(text)
 
     return "\n\n".join(formatted)
 
 
-# ==========================================
-# STEP 10: BUILD COMPLETE RAG CHAIN
-# ==========================================
+# ----------------------------------
+# 9. BUILD RAG CHAIN USING LCEL
+# ----------------------------------
 
 rag_chain = (
+
     {
         "context": retriever | format_docs,
         "question": RunnablePassthrough()
     }
+
     | prompt
     | llm
     | StrOutputParser()
+
 )
 
 
-# ==========================================
-# STEP 11: ASK QUESTIONS
-# ==========================================
+# ----------------------------------
+# 10. ASK QUESTIONS
+# ----------------------------------
 
-print("\n================================")
-print("       RESEARCHPILOT")
-print("================================")
+print("\nResearchPilot is ready!")
 
 while True:
 
-    question = input(
-        "\nAsk a question (type exit to stop): "
-    ).strip()
+    question = input("\nAsk a question (or type exit): ")
 
     if question.lower() == "exit":
-        print("ResearchPilot closed.")
         break
-
-    if not question:
-        continue
-
-    print("\nSearching research papers...")
 
     answer = rag_chain.invoke(question)
 
-    print("\nANSWER:")
+    print("\nANSWER:\n")
     print(answer)
 
-    # Display retrieved source references
-    retrieved_docs = retriever.invoke(question)
+    print("\nSOURCES:\n")
 
-    print("\nSOURCES USED:")
+    source_docs = retriever.invoke(question)
 
-    for doc in retrieved_docs:
+    for doc in source_docs:
 
-        source = doc.metadata.get("source", "Unknown")
-        page = doc.metadata.get("page", 0) + 1
-
-        print(f"- {source}, Page {page}")
+        print(
+            doc.metadata.get("source"),
+            "| Page:",
+            doc.metadata.get("page", 0) + 1
+        )
